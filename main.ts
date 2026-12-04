@@ -4,22 +4,34 @@
 // no parameter properties, no namespaces — so Node 22 type stripping works).
 //
 // Usage:
-//   node main.ts [puzzle.txt]        solve one puzzle, print the grid to stdout
-//   node main.ts -                  read the puzzle from stdin
+//   node main.ts                 set mode (the grader contract): solve
+//                                /input/i001..i010/puzzle.txt and write
+//                                /output/<id>/solution.txt for each.
+//                                Directories come from MAKEFUN_INPUT_DIR
+//                                and MAKEFUN_OUTPUT_DIR (defaults
+//                                '/input' and '/output'). Always exits 0:
+//                                a bad instance is logged to stderr and
+//                                answered with a fallback grid (or skipped
+//                                if even its size is unknown), and the run
+//                                continues with the next instance.
+//   node main.ts [puzzle.txt]    solve one puzzle, print the grid to stdout
+//   node main.ts -               read the puzzle from stdin
 //
-// Puzzle file format (see README.md — the exact harness format was not
-// available, so this is the documented, most-standard assumption):
+// Puzzle file format (per the competition's public rules):
 //   line 1: "<width> <height>"
 //   next <height> lines: row clues, top to bottom
 //   next <width> lines:  column clues, left to right
 //   A clue line is space- (or comma-) separated block lengths.
 //   An empty line or "0" means the line has no filled blocks.
 //
-// Output (stdout, nothing else):
+// Output (set mode): <outputDir>/<id>/solution.txt per instance —
 //   <height> lines of <width> characters, '1' = filled, '0' = empty.
+//   Output (single-puzzle mode): the same grid on stdout, nothing else.
 //
-// Exit code: 0 on success (a grid is always printed, even on timeout —
-// the grid may then be partial). Diagnostics go to stderr.
+// Exit code: single-puzzle mode exits 0 on a solved or best-effort grid
+// (a grid is always printed, even on timeout — the grid may then be
+// partial), 1 with an `error:` line on stderr when the puzzle file does
+// not parse. Set mode ALWAYS exits 0. Diagnostics go to stderr.
 //
 // Determinism: the search budget is a NODE COUNT, not wall-clock time,
 // so the same puzzle always explores the same nodes and prints the same
@@ -34,12 +46,17 @@
 //     puzzles burn the whole budget; 600 keeps the worst measured set
 //     total at ~29 s of the 60 s wall, with the same 7/20 solves as
 //     budgets of 1000 or 2000 (which total 49 s and ~95 s — over the wall).
+//   MAKEFUN_INPUT_DIR    set mode: directory holding <id>/puzzle.txt,
+//     default '/input'.
+//   MAKEFUN_OUTPUT_DIR   set mode: directory for <id>/solution.txt,
+//     default '/output'.
 //   NONOGRAM_PROPAGATE_ONLY=1  run constraint propagation only, then exit
 //     0 if the puzzle is solved by propagation alone, 1 if propagation
 //     stalls with unknown cells, 2 on contradiction. Used by the test
 //     generator to find puzzles that REQUIRE search.
 
 import * as fs from 'node:fs';
+import * as path from 'node:path';
 
 const UNKNOWN = 0;
 const FILLED = 1;
@@ -825,33 +842,156 @@ function solve(p: Puzzle, nodeBudget: number): SolveResult {
 // Entry point
 // ---------------------------------------------------------------------------
 
-function printGrid(grid: Uint8Array, p: Puzzle): void {
+function gridText(grid: Uint8Array, w: number, h: number): string {
   const lines: string[] = [];
-  for (let r = 0; r < p.h; r++) {
+  for (let r = 0; r < h; r++) {
     let s = '';
-    for (let c = 0; c < p.w; c++) {
-      const v = grid[r * p.w + c];
+    for (let c = 0; c < w; c++) {
+      const v = grid[r * w + c];
       s += v === FILLED ? '1' : '0';
     }
     lines.push(s);
   }
-  process.stdout.write(lines.join('\n') + '\n');
+  return lines.join('\n') + '\n';
+}
+
+function printGrid(grid: Uint8Array, p: Puzzle): void {
+  process.stdout.write(gridText(grid, p.w, p.h));
+}
+
+function writeSolutionFile(
+  outputDir: string,
+  id: string,
+  grid: Uint8Array,
+  w: number,
+  h: number,
+): void {
+  const dir = path.join(outputDir, id);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'solution.txt');
+  fs.writeFileSync(file, gridText(grid, w, h), 'utf8');
+  // The solution must be world-readable: the default mode follows the
+  // process umask (0660 under umask 0007 here), so force it explicitly.
+  // chmod is not masked by the umask. A chmod failure must not fail the
+  // instance — the file itself is already written.
+  try {
+    fs.chmodSync(dir, 0o755);
+  } catch {}
+  try {
+    fs.chmodSync(file, 0o644);
+  } catch {}
+}
+
+// Parse ONLY the header line ("<width> <height>") of a puzzle file.
+// Used in set mode to salvage the grid size when the full parse fails,
+// so a best-effort (all-zero) file of the right shape can still be
+// written. Returns null when even the header is unusable.
+function tryParseSize(text: string): { w: number; h: number } | null {
+  const lines = text.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && lines[i].trim() === '') i++;
+  if (i >= lines.length) return null;
+  const head = lines[i].trim().split(/[\s,]+/).filter((s) => s.length > 0);
+  if (head.length !== 2 || !/^\d+$/.test(head[0]) || !/^\d+$/.test(head[1])) return null;
+  const w = parseInt(head[0], 10);
+  const h = parseInt(head[1], 10);
+  if (w <= 0 || h <= 0 || w > 10000 || h > 10000) return null;
+  return { w, h };
+}
+
+// Solve one instance in set mode. Never throws: every failure is logged
+// to stderr and (when the size is known) answered with an all-zero grid
+// of the right shape, so one bad instance can never fail the whole run.
+// Returns a short outcome label for the run summary.
+function solveInstance(id: string, inputDir: string, outputDir: string, nodeLimit: number): string {
+  const inFile = path.join(inputDir, id, 'puzzle.txt');
+  let text: string;
+  try {
+    text = fs.readFileSync(inFile, 'utf8');
+  } catch (e) {
+    console.error(`${id}: error: cannot read ${inFile}: ${e instanceof Error ? e.message : String(e)}`);
+    return 'missing';
+  }
+  let puzzle: Puzzle;
+  try {
+    puzzle = parsePuzzle(text);
+  } catch (e) {
+    console.error(`${id}: error: ${e instanceof Error ? e.message : String(e)}`);
+    const size = tryParseSize(text);
+    if (!size) return 'unparsable';
+    try {
+      writeSolutionFile(outputDir, id, new Uint8Array(size.w * size.h).fill(EMPTY), size.w, size.h);
+      console.error(`${id}: wrote all-zero ${size.w}x${size.h} fallback grid`);
+      return 'fallback';
+    } catch (e2) {
+      console.error(
+        `${id}: error: cannot write fallback: ${e2 instanceof Error ? e2.message : String(e2)}`,
+      );
+      return 'unwritable';
+    }
+  }
+  try {
+    const res = solve(puzzle, nodeLimit);
+    writeSolutionFile(outputDir, id, res.grid, puzzle.w, puzzle.h);
+    console.error(
+      `${id}: solved=${res.solved} timedOut=${res.timedOut} nodes=${res.nodes}/${nodeLimit} ` +
+        `ms=${res.ms} size=${puzzle.w}x${puzzle.h}`,
+    );
+    return res.solved ? 'solved' : 'best-effort';
+  } catch (e) {
+    console.error(`${id}: error: solve failed: ${e instanceof Error ? e.message : String(e)}`);
+    try {
+      writeSolutionFile(outputDir, id, new Uint8Array(puzzle.w * puzzle.h).fill(EMPTY), puzzle.w, puzzle.h);
+      console.error(`${id}: wrote all-zero ${puzzle.w}x${puzzle.h} fallback grid`);
+      return 'fallback';
+    } catch (e2) {
+      console.error(
+        `${id}: error: cannot write fallback: ${e2 instanceof Error ? e2.message : String(e2)}`,
+      );
+      return 'unwritable';
+    }
+  }
+}
+
+// Set mode (the grader contract): no arguments. Solves i001..i010 from
+// MAKEFUN_INPUT_DIR (default '/input') and writes
+// MAKEFUN_OUTPUT_DIR/<id>/solution.txt for each (default '/output'),
+// creating directories. Always exits 0 — a failure on one instance is
+// logged and answered with a fallback grid (or skipped if even the size
+// is unknown), and the run continues with the next instance. Nothing is
+// written to stdout in this mode.
+function runSetMode(nodeLimit: number): number {
+  const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+  const counts = new Map<string, number>();
+  for (let n = 1; n <= 10; n++) {
+    const id = `i${String(n).padStart(3, '0')}`;
+    const outcome = solveInstance(id, inputDir, outputDir, nodeLimit);
+    counts.set(outcome, (counts.get(outcome) || 0) + 1);
+  }
+  const summary = [...counts.entries()].map(([k, v]) => `${k}=${v}`).join(' ');
+  console.error(`set mode done: ${summary}`);
+  return 0;
 }
 
 function main(): number {
   const args = process.argv.slice(2);
   const nodeLimit = parseInt(process.env.NONOGRAM_NODE_LIMIT || '600', 10);
+
+  // No arguments: set mode (the grader contract). See runSetMode.
+  if (args.length === 0) return runSetMode(nodeLimit);
+
   const propagateOnly = process.env.NONOGRAM_PROPAGATE_ONLY === '1';
 
   let text: string;
   if (args[0] === '-') {
     text = fs.readFileSync(0, 'utf8');
   } else {
-    const path = args[0] || 'puzzle.txt';
+    const filePath = args[0];
     try {
-      text = fs.readFileSync(path, 'utf8');
+      text = fs.readFileSync(filePath, 'utf8');
     } catch (e) {
-      console.error(`error: cannot read ${path}: ${e instanceof Error ? e.message : String(e)}`);
+      console.error(`error: cannot read ${filePath}: ${e instanceof Error ? e.message : String(e)}`);
       return 1;
     }
   }
